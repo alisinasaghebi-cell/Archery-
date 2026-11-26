@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0F1F1A">
+<title>تمرین ریلیز</title>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#0F1F1A;--card:#18302A;--line:#3A5249;--text:#F4F1EA;--mute:#B9C4BC;--amber:#F2B84B;--ok:#7BD389;--err:#FF8A7A}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:'Vazirmatn',system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px max(24px,env(safe-area-inset-bottom));max-width:480px;margin-inline:auto}
+h1{font-size:26px;font-weight:800;margin:8px 0 12px}
+.stage{border-radius:20px;overflow:hidden;background:#07110E;border:1px solid #25403A;aspect-ratio:3/4}
+canvas{width:100%;height:100%;display:block;object-fit:contain}
+canvas.mirror{transform:scaleX(-1)}
+.banner{margin:12px 0;padding:14px 16px;border-radius:16px;background:var(--card);border:1px solid var(--line);font-weight:700;line-height:1.7;min-height:56px}
+.banner.ok{border-color:var(--ok);color:var(--ok)}
+.banner.err{background:#3A1814;border-color:#FF6B5B;color:#FFB4A8}
+.counts{display:flex;gap:12px}
+.counts div{flex:1;background:var(--card);border-radius:16px;padding:12px 16px}
+.counts small{display:block;color:var(--mute);font-size:14px}
+.counts b{font-size:36px;font-weight:800}
+#nOk{color:var(--ok)}#nBad{color:var(--err)}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+button{font-family:inherit;font-size:16px;font-weight:700;min-height:48px;border-radius:14px;padding:0 16px;border:1px solid var(--line);background:transparent;color:var(--text);flex:1 1 140px}
+button.primary{background:var(--amber);color:#0F1F1A;border:0;font-size:18px;min-height:56px;flex-basis:100%}
+.info{margin-top:12px;font-size:13px;color:var(--mute);line-height:1.8;direction:ltr;text-align:left}
+</style>
+</head>
+<body>
+<h1>تمرین ریلیز</h1>
+<div class="stage" id="stage"><canvas id="c"></canvas></div>
+<div id="banner" class="banner">برای شروع، دکمه‌ی «شروع دوربین» را بزن.</div>
+<div class="counts">
+<div><small>تکرار درست</small><b id="nOk">۰</b></div>
+<div><small>تکرار نامعتبر</small><b id="nBad">۰</b></div>
+</div>
+<div class="row">
+<button class="primary" id="start">شروع دوربین</button>
+<button id="calOk">ثبت حالت درست</button>
+<button id="calBad">ثبت حالت نادرست</button>
+<button id="swap">تعویض چپ/راست</button>
+<button id="flip">چرخاندن دوربین</button>
+<button id="reset">صفر کردن شمارنده</button>
+</div>
+<div class="info" id="info"></div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/+esm";
+
+const $ = id => document.getElementById(id);
+const fa = n => Number(n).toLocaleString('fa-IR');
+const canvas = $('c'), ctx = canvas.getContext('2d');
+const video = document.createElement('video');
+video.playsInline = true; video.muted = true;
+
+// ---------- تنظیمات و کالیبراسیون ----------
+const cfg = { anchor: 0.6, okRatio: null, badRatio: null };
+try { Object.assign(cfg, JSON.parse(localStorage.getItem('archery-cfg') || '{}')); } catch (e) {}
+const save = () => { try { localStorage.setItem('archery-cfg', JSON.stringify(cfg)); } catch (e) {} };
+
+// حد خطا: نسبت (ارتفاع آرنج بالای خط شانه) ÷ عرض شانه‌ها
+function thr() {
+  const o = cfg.okRatio, b = cfg.badRatio;
+  if (o != null && b != null && o > b) return o - 0.4 * (o - b);
+  if (o != null) return o - 0.05;
+  return 0.03;
+}
+
+// ---------- وضعیت ----------
+let landmarker, stream, facing = 'user', swapped = false, running = false;
+let nOk = 0, nBad = 0;
+let state = 'idle', invalid = false, lowStart = null, cooldown = 0;
+let ratio = null, dist = null, cap = null, lastT = -1, frameN = 0;
+
+const showCounts = () => { $('nOk').textContent = fa(nOk); $('nBad').textContent = fa(nBad); };
+showCounts();
+
+let lastBanner = '';
+function setBanner(text, cls = '') {
+  const k = text + '|' + cls;
+  if (k === lastBanner) return;
+  lastBanner = k;
+  const b = $('banner');
+  b.textContent = text;
+  b.className = 'banner ' + cls;
+}
+
+let audio;
+function alertUser() {
+  try {
+    audio = audio || new AudioContext();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 440; g.gain.value = 0.15;
+    o.connect(g); g.connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + 0.2);
+  } catch (e) {}
+  try { navigator.vibrate && navigator.vibrate(200); } catch (e) {}
+}
+
+// ---------- دوربین و مدل ----------
+async function initModel() {
+  setBanner('در حال بارگذاری مدل تشخیص بدن…');
+  const fileset = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+  for (const delegate of ['GPU', 'CPU']) {
+    try {
+      landmarker = await PoseLandmarker.createFromOptions(fileset, {
+        baseOptions: {
+          modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
+          delegate
+        },
+        runningMode: 'VIDEO', numPoses: 1
+      });
+      return;
+    } catch (e) { if (delegate === 'CPU') throw e; }
+  }
+}
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: facing, width: { ideal: 960 }, height: { ideal: 720 } }, audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  $('stage').style.aspectRatio = video.videoWidth + '/' + video.videoHeight;
+  canvas.classList.toggle('mirror', facing === 'user');
+  lastT = -1;
+  try { navigator.wakeLock && navigator.wakeLock.request('screen'); } catch (e) {}
+}
+
+$('start').onclick = async () => {
+  try {
+    if (!landmarker) await initModel();
+    await startCamera();
+    if (!running) { running = true; requestAnimationFrame(loop); }
+    setBanner('بدن را در کادر بگیر: هر دو شانه و آرنج راست دیده شوند.');
+  } catch (e) {
+    setBanner('خطا: ' + (e.message || e) + ' — دسترسی دوربین و اینترنت را بررسی کن.', 'err');
+  }
+};
+$('flip').onclick = async () => {
+  facing = facing === 'user' ? 'environment' : 'user';
+  if (running) { try { await startCamera(); } catch (e) { setBanner('چرخاندن دوربین ممکن نشد.', 'err'); } }
+};
+$('swap').onclick = () => { swapped = !swapped; setBanner(swapped ? 'حالا آرنج چپِ تصویر چک می‌شود.' : 'حالا آرنج راستِ تصویر چک می‌شود.'); };
+$('reset').onclick = () => { nOk = 0; nBad = 0; state = 'idle'; showCounts(); setBanner('شمارنده صفر شد.'); };
+$('calOk').onclick = () => capture('ok');
+$('calBad').onclick = () => capture('bad');
+
+// ---------- کالیبراسیون ----------
+function capture(kind) {
+  if (ratio == null) { setBanner('اول دوربین را شروع کن و بدن را در کادر بگیر.', 'err'); return; }
+  const name = kind === 'ok' ? 'درست' : 'نادرست';
+  let n = 3;
+  setBanner('حالت ' + name + ' را بگیر و ثابت نگه دار… ' + fa(n));
+  const t = setInterval(() => {
+    n--;
+    if (n > 0) setBanner('حالت ' + name + ' را بگیر و ثابت نگه دار… ' + fa(n));
+    else { clearInterval(t); cap = { kind, r: [], d: [], until: performance.now() + 1000 }; setBanner('در حال ثبت…'); }
+  }, 1000);
+}
+
+function finishCapture() {
+  const avg = a => a.reduce((s, x) => s + x, 0) / a.length;
+  const r = avg(cap.r), d = avg(cap.d);
+  if (cap.kind === 'ok') {
+    cfg.okRatio = r;
+    if (d > 0.2 && d < 1.5) cfg.anchor = d;
+  } else cfg.badRatio = r;
+  save();
+  const kind = cap.kind; cap = null;
+  const o = cfg.okRatio, b = cfg.badRatio;
+  if (o != null && b != null && o - b < 0.03) setBanner('فرق دو حالت خیلی کم است؛ حالت نادرست را کمی پایین‌تر بگیر و دوباره ثبت کن.', 'err');
+  else setBanner('حالت ' + (kind === 'ok' ? 'درست' : 'نادرست') + ' ثبت شد.', 'ok');
+}
+
+// ---------- حلقه‌ی اصلی ----------
+function loop() {
+  requestAnimationFrame(loop);
+  if (video.readyState < 2 || video.currentTime === lastT) return;
+  lastT = video.currentTime;
+  const now = performance.now();
+  const res = landmarker.detectForVideo(video, now);
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  const lm = res.landmarks && res.landmarks[0];
+  if (!lm) { setBanner('بدنی دیده نمی‌شود.'); return; }
+  process(lm, now);
+}
+
+function process(lm, now) {
+  const cw = canvas.width, ch = canvas.height;
+  const I = swapped ? { sh: 11, osh: 12, el: 13, wr: 15 } : { sh: 12, osh: 11, el: 14, wr: 16 };
+  const sh = lm[I.sh], osh = lm[I.osh], el = lm[I.el], wr = lm[I.wr], nose = lm[0];
+  const seen = [sh, osh, el, wr, nose].every(p => (p.visibility ?? 1) > 0.5);
+
+  const P = p => [p.x * cw, p.y * ch];
+  const line = (a, b, color) => { ctx.beginPath(); ctx.moveTo(...P(a)); ctx.lineTo(...P(b)); ctx.strokeStyle = color; ctx.lineWidth = 5; ctx.lineCap = 'round'; ctx.stroke(); };
+  const dot = (p, r, color) => { ctx.beginPath(); ctx.arc(...P(p), r, 0, 7); ctx.fillStyle = color; ctx.fill(); };
+
+  const W = Math.hypot((sh.x - osh.x) * cw, (sh.y - osh.y) * ch);
+  const rawRatio = ((sh.y - el.y) * ch) / W;
+  const rawDist = Math.hypot((wr.x - nose.x) * cw, (wr.y - nose.y) * ch) / W;
+  ratio = ratio == null ? rawRatio : ratio * 0.6 + rawRatio * 0.4;
+  dist = dist == null ? rawDist : dist * 0.6 + rawDist * 0.4;
+  const T = thr();
+  const low = ratio < T;
+
+  // رسم
+  line(sh, osh, '#F4F1EA'); line(sh, el, low ? '#FF6B5B' : '#F4F1EA'); line(el, wr, low ? '#FF6B5B' : '#F4F1EA');
+  dot(sh, 7, '#F4F1EA'); dot(osh, 7, '#F4F1EA'); dot(wr, 7, '#F4F1EA'); dot(nose, 6, '#F4F1EA');
+  dot(el, 12, low ? '#FF6B5B' : '#7BD389');
+  const limitY = sh.y * ch - T * W, ex = el.x * cw;
+  ctx.setLineDash([10, 8]); ctx.beginPath(); ctx.moveTo(ex - W * 0.6, limitY); ctx.lineTo(ex + W * 0.6, limitY);
+  ctx.strokeStyle = '#F2B84B'; ctx.lineWidth = 3; ctx.stroke(); ctx.setLineDash([]);
+
+  if (++frameN % 6 === 0) $('info').textContent = 'elbow ratio: ' + ratio.toFixed(2) + '  |  limit: ' + T.toFixed(2) + '  |  hand-face: ' + dist.toFixed(2);
+
+  if (!seen) { setBanner('بدن کامل دیده نمی‌شود: شانه‌ها و دست راست را در کادر بیاور.'); return; }
+
+  // ثبت کالیبراسیون
+  if (cap) {
+    cap.r.push(ratio); cap.d.push(dist);
+    if (now > cap.until) finishCapture();
+    return;
+  }
+
+  // ماشین حالت تکرار
+  const A = cfg.anchor;
+  if (state === 'idle' && now > cooldown && dist < 2.0 * A) {
+    state = 'draw'; invalid = false; lowStart = null;
+    setBanner('تکرار در جریان است…');
+  }
+  if (state !== 'idle') {
+    // چک آرنج در تمام مسیر
+    if (low) {
+      lowStart = lowStart ?? now;
+      if (now - lowStart > 200 && !invalid) {
+        invalid = true; alertUser();
+        setBanner('آرنج پایین است — این تکرار شمرده نمی‌شود', 'err');
+      }
+    } else lowStart = null;
+
+    if (state === 'draw' && dist < 1.3 * A) state = 'anchor';
+    if (state === 'anchor' && dist > 1.8 * A) {          // ریلیز
+      state = 'idle'; cooldown = now + 600;
+      if (invalid) { nBad++; setBanner('تکرار نامعتبر: آرنج پایین بود', 'err'); }
+      else { nOk++; setBanner('تکرار درست شمرده شد', 'ok'); }
+      showCounts();
+    } else if (state === 'draw' && dist > 2.4 * A) state = 'idle';  // منصرف شد
+  }
+}
+</script>
+</body>
+</html>
